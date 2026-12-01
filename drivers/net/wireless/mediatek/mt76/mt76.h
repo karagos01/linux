@@ -265,6 +265,8 @@ struct mt76_queue {
 	dma_addr_t desc_dma;
 	struct sk_buff *rx_head;
 	struct page_pool *page_pool;
+
+	struct mt76_dma_resv *resv;
 };
 
 struct mt76_mcu_ops {
@@ -1362,6 +1364,8 @@ static inline int mt76_init_tx_queue(struct mt76_phy *phy, int qid, int idx,
 	return 0;
 }
 
+void mt76_dma_reserve_mcu_bufs(struct mt76_dev *dev, struct mt76_queue *q);
+
 static inline int mt76_init_mcu_queue(struct mt76_dev *dev, int qid, int idx,
 				      int n_desc, int ring_base)
 {
@@ -1372,6 +1376,7 @@ static inline int mt76_init_mcu_queue(struct mt76_dev *dev, int qid, int idx,
 		return PTR_ERR(q);
 
 	dev->q_mcu[qid] = q;
+	mt76_dma_reserve_mcu_bufs(dev, q);
 
 	return 0;
 }

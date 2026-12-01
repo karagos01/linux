@@ -376,6 +376,74 @@ mt76_dma_add_buf(struct mt76_dev *dev, struct mt76_queue *q,
 	return idx;
 }
 
+/*
+ * On a device behind a restricted DMA pool every streaming mapping takes
+ * slots from that pool, and once it is full the MCU commands that could
+ * recover the device cannot be mapped either. Give the MCU queues of such
+ * devices a few buffers allocated from the pool up front; commands are
+ * copied into them and fall back to a streaming mapping only when all are
+ * in use or the command is larger.
+ */
+#define MT_DMA_RESV_BUFS	8
+#define MT_DMA_RESV_SIZE	(4096 + 256)
+
+struct mt76_dma_resv {
+	void *buf;
+	dma_addr_t dma;
+	unsigned long busy;
+};
+
+void mt76_dma_reserve_mcu_bufs(struct mt76_dev *dev, struct mt76_queue *q)
+{
+	struct mt76_dma_resv *resv;
+
+	if (!is_swiotlb_force_bounce(dev->dma_dev))
+		return;
+
+	resv = devm_kzalloc(dev->dev, sizeof(*resv), GFP_KERNEL);
+	if (!resv)
+		return;
+
+	resv->buf = dmam_alloc_coherent(dev->dma_dev,
+					MT_DMA_RESV_BUFS * MT_DMA_RESV_SIZE,
+					&resv->dma, GFP_KERNEL);
+	if (!resv->buf) {
+		dev_warn(dev->dev, "no reserved buffers for MCU queue %d\n",
+			 q->hw_idx);
+		return;
+	}
+
+	q->resv = resv;
+}
+EXPORT_SYMBOL_GPL(mt76_dma_reserve_mcu_bufs);
+
+static int
+mt76_dma_resv_get(struct mt76_queue *q, int len)
+{
+	int i;
+
+	if (!q->resv || len > MT_DMA_RESV_SIZE)
+		return -1;
+
+	for (i = 0; i < MT_DMA_RESV_BUFS; i++)
+		if (!test_and_set_bit(i, &q->resv->busy))
+			return i;
+
+	return -1;
+}
+
+static void
+mt76_dma_resv_put(struct mt76_queue *q, dma_addr_t addr)
+{
+	struct mt76_dma_resv *resv = q->resv;
+
+	if (!resv || addr < resv->dma ||
+	    addr >= resv->dma + MT_DMA_RESV_BUFS * MT_DMA_RESV_SIZE)
+		return;
+
+	clear_bit((addr - resv->dma) / MT_DMA_RESV_SIZE, &resv->busy);
+}
+
 static void
 mt76_dma_tx_cleanup_idx(struct mt76_dev *dev, struct mt76_queue *q, int idx,
 			struct mt76_queue_entry *prev_e)
@@ -385,6 +453,8 @@ mt76_dma_tx_cleanup_idx(struct mt76_dev *dev, struct mt76_queue *q, int idx,
 	if (!e->skip_buf0)
 		dma_unmap_single(dev->dma_dev, e->dma_addr[0], e->dma_len[0],
 				 DMA_TO_DEVICE);
+	else
+		mt76_dma_resv_put(q, e->dma_addr[0]);
 
 	if (!e->skip_buf1)
 		dma_unmap_single(dev->dma_dev, e->dma_addr[1], e->dma_len[1],
@@ -610,6 +680,7 @@ mt76_dma_tx_queue_skb_raw(struct mt76_dev *dev, struct mt76_queue *q,
 {
 	struct mt76_queue_buf buf = {};
 	dma_addr_t addr;
+	int slot;
 
 	if (test_bit(MT76_MCU_RESET, &dev->phy.state))
 		goto error;
@@ -617,10 +688,18 @@ mt76_dma_tx_queue_skb_raw(struct mt76_dev *dev, struct mt76_queue *q,
 	if (q->queued + 1 >= q->ndesc - 1)
 		goto error;
 
-	addr = dma_map_single(dev->dma_dev, skb->data, skb->len,
-			      DMA_TO_DEVICE);
-	if (unlikely(dma_mapping_error(dev->dma_dev, addr)))
-		goto error;
+	slot = mt76_dma_resv_get(q, skb->len);
+	if (slot >= 0) {
+		memcpy(q->resv->buf + slot * MT_DMA_RESV_SIZE, skb->data,
+		       skb->len);
+		addr = q->resv->dma + slot * MT_DMA_RESV_SIZE;
+		buf.skip_unmap = true;
+	} else {
+		addr = dma_map_single(dev->dma_dev, skb->data, skb->len,
+				      DMA_TO_DEVICE);
+		if (unlikely(dma_mapping_error(dev->dma_dev, addr)))
+			goto error;
+	}
 
 	buf.addr = addr;
 	buf.len = skb->len;
