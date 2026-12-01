@@ -4,6 +4,7 @@
  */
 
 #include <linux/dma-mapping.h>
+#include <linux/swiotlb.h>
 #include "mt76.h"
 #include "dma.h"
 #include "mt76_connac.h"
@@ -943,6 +944,21 @@ mt76_dma_rx_reset(struct mt76_dev *dev, enum mt76_rxq_id qid)
 		mt76_dma_rx_fill(dev, q, false);
 }
 
+/*
+ * With a restricted DMA pool (or swiotlb=force) every page of the rx
+ * page_pool is a bounce buffer and holds swiotlb slots for as long as it
+ * is not back in the pool, including while its data waits in a socket
+ * receive queue. A few sockets that stop reading for a moment then use up
+ * the whole pool, after which neither rx buffers nor MCU commands can be
+ * mapped and the device does not recover. Copy the data of such devices
+ * out of the rx buffers so the pages go back to the pool at once.
+ */
+static bool
+mt76_dma_rx_copy(struct mt76_dev *dev)
+{
+	return is_swiotlb_force_bounce(dev->dma_dev);
+}
+
 static void
 mt76_add_fragment(struct mt76_dev *dev, struct mt76_queue *q, void *data,
 		  int len, bool more, u32 info, bool allow_direct)
@@ -952,10 +968,25 @@ mt76_add_fragment(struct mt76_dev *dev, struct mt76_queue *q, void *data,
 	int nr_frags = shinfo->nr_frags;
 
 	if (nr_frags < ARRAY_SIZE(shinfo->frags)) {
-		struct page *page = virt_to_head_page(data);
-		int offset = data - page_address(page) + q->buf_offset;
+		void *frag = mt76_dma_rx_copy(dev) ? napi_alloc_frag(len) : NULL;
+		struct page *page;
+		int offset;
 
-		skb_add_rx_frag(skb, nr_frags, page, offset, len, q->buf_size);
+		if (frag) {
+			memcpy(frag, data + q->buf_offset, len);
+			mt76_put_page_pool_buf(data, allow_direct);
+			page = virt_to_head_page(frag);
+			offset = frag - page_address(page);
+			skb_add_rx_frag(skb, nr_frags, page, offset, len,
+					SKB_DATA_ALIGN(len));
+		} else {
+			page = virt_to_head_page(data);
+			offset = data - page_address(page) + q->buf_offset;
+			skb_add_rx_frag(skb, nr_frags, page, offset, len,
+					q->buf_size);
+			/* a pool page: return it to the pool when freed */
+			skb_mark_for_recycle(skb);
+		}
 	} else {
 		mt76_put_page_pool_buf(data, allow_direct);
 	}
@@ -1042,12 +1073,23 @@ mt76_dma_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
 		    !(dev->drv->rx_check(dev, data, len)))
 			goto free_frag;
 
-		skb = napi_build_skb(data, q->buf_size);
-		if (!skb)
-			goto free_frag;
+		if (mt76_dma_rx_copy(dev)) {
+			skb = napi_alloc_skb(&dev->napi[q - dev->q_rx],
+					     q->buf_offset + len);
+			if (!skb)
+				goto free_frag;
 
-		skb_reserve(skb, q->buf_offset);
-		skb_mark_for_recycle(skb);
+			skb_reserve(skb, q->buf_offset);
+			memcpy(skb->data, data + q->buf_offset, len);
+			mt76_put_page_pool_buf(data, allow_direct);
+		} else {
+			skb = napi_build_skb(data, q->buf_size);
+			if (!skb)
+				goto free_frag;
+
+			skb_reserve(skb, q->buf_offset);
+			skb_mark_for_recycle(skb);
+		}
 
 		*(u32 *)skb->cb = info;
 
