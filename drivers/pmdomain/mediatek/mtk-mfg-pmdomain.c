@@ -1264,10 +1264,34 @@ static void mtk_mfg_remove(struct platform_device *pdev)
 	cpu_latency_qos_remove_request(&mfg->qos);
 }
 
+/*
+ * On MT6878 the secure firmware has the EB suspend the GPU when the SoC goes
+ * to sleep, and resets the SoC if the EB still holds the GPU power then. The
+ * GPU domain has normally been powered off by its consumers' suspend by now;
+ * if something keeps it on (e.g. a GPU driver that failed to probe, holding
+ * off sync_state), refuse to suspend instead.
+ */
+static int mtk_mfg_suspend_noirq(struct device *dev)
+{
+	struct mtk_mfg *mfg = dev_get_drvdata(dev);
+
+	if (mfg->variant->eb_always_on && mfg->pd.status == GENPD_STATE_ON) {
+		dev_warn(dev, "GPU still powered, refusing to suspend\n");
+		return -EBUSY;
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops mtk_mfg_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(mtk_mfg_suspend_noirq, NULL)
+};
+
 static struct platform_driver mtk_mfg_driver = {
 	.driver = {
 		.name = "mtk-mfg-pmdomain",
 		.of_match_table = mtk_mfg_of_match,
+		.pm = pm_sleep_ptr(&mtk_mfg_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 	.probe = mtk_mfg_probe,
