@@ -138,6 +138,7 @@ struct mtk_apu_top {
 	struct device *dev;
 	void __iomem *rpc;
 	struct generic_pm_domain genpd;
+	bool system_sleep;
 };
 
 static int mtk_apu_top_power_on(struct generic_pm_domain *genpd)
@@ -147,6 +148,16 @@ static int mtk_apu_top_power_on(struct generic_pm_domain *genpd)
 	int ret;
 
 	if (readl(top->rpc + APU_RPC_INTF_PWR_RDY) & APU_RPC_INTF_PWR_RDY_RCX)
+		return 0;
+
+	/*
+	 * genpd powers every domain on in the noirq phase of a system resume,
+	 * whether its devices need it or not. Waking the APU here warm boots
+	 * the firmware with nobody to talk to, and it then never goes back to
+	 * sleep. Only the firmware host powers the APU on for a reason, and it
+	 * does so through runtime PM, after the system is up again.
+	 */
+	if (READ_ONCE(top->system_sleep))
 		return 0;
 
 	apu_smc(APU_OP_PWR_RCX, APU_PWR_RCX_AFC_EN);
@@ -210,8 +221,29 @@ static int mtk_apu_top_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	platform_set_drvdata(pdev, top);
 	return of_genpd_add_provider_simple(pdev->dev.of_node, &top->genpd);
 }
+
+static int mtk_apu_top_suspend_late(struct device *dev)
+{
+	struct mtk_apu_top *top = dev_get_drvdata(dev);
+
+	WRITE_ONCE(top->system_sleep, true);
+	return 0;
+}
+
+static int mtk_apu_top_resume_early(struct device *dev)
+{
+	struct mtk_apu_top *top = dev_get_drvdata(dev);
+
+	WRITE_ONCE(top->system_sleep, false);
+	return 0;
+}
+
+static const struct dev_pm_ops mtk_apu_top_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(mtk_apu_top_suspend_late, mtk_apu_top_resume_early)
+};
 
 static const struct of_device_id mtk_apu_top_of_match[] = {
 	{ .compatible = "mediatek,mt6878-apu-top" },
@@ -223,6 +255,7 @@ static struct platform_driver mtk_apu_top_driver = {
 	.driver = {
 		.name = "mtk-apu-top",
 		.of_match_table = mtk_apu_top_of_match,
+		.pm = pm_sleep_ptr(&mtk_apu_top_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };
@@ -248,8 +281,11 @@ struct mtk_apu {
 	u8 rx[APU_SHARE_BUFFER_SIZE];
 
 	bool powered;
+	bool woke;
+	bool booted;
 	struct completion boot_done;
 	struct work_struct boot_work;
+	struct work_struct hold_work;
 };
 
 static u32 mtk_apu_csum(const void *data, u32 len)
@@ -313,6 +349,7 @@ static void mtk_apu_deep_idle(struct mtk_apu *apu, const struct apu_dpidle_msg *
 		mtk_apu_ipi_send(apu, APU_IPI_DEEP_IDLE, &ack, sizeof(ack));
 		/* The mailbox goes away with the power */
 		apu->powered = false;
+		flush_work(&apu->hold_work);
 		pm_runtime_put_sync(apu->dev);
 		dev_info(apu->dev, "firmware powered the APU off\n");
 		mtk_lpm_infra_sleep_allow();
@@ -328,12 +365,16 @@ static irqreturn_t mtk_apu_irq(int irq, void *priv)
 	u32 status;
 	int i;
 
-	if (!apu->powered)
-		return IRQ_NONE;
-
+	/*
+	 * The firmware can power the APU on again by itself, e.g. after the SoC
+	 * comes back from system suspend, and then talks to the host before
+	 * the host has asked for anything. The mailbox raising its interrupt
+	 * means it is powered, so read it whatever the host thinks.
+	 */
 	status = readl(apu->mbox + APU_MBOX_OUTBOX_IRQ);
 	if (!status)
 		return IRQ_NONE;
+	apu->woke = !apu->powered;
 
 	for (i = 0; i < APU_MBOX_HDR_SLOTS; i++)
 		((u32 *)&apu->hdr)[i] = readl(apu->mbox + APU_MBOX_OUTBOX + 4 * i);
@@ -352,6 +393,17 @@ static irqreturn_t mtk_apu_irq_thread(int irq, void *priv)
 	struct mtk_apu *apu = priv;
 	struct apu_mbox_hdr *hdr = &apu->hdr;
 
+	if (apu->woke) {
+		/*
+		 * Hold the power the firmware took until it lets it go again.
+		 * This can run in the noirq phase of a system resume, when
+		 * runtime PM is off, so take the reference from a work item.
+		 */
+		apu->powered = true;
+		queue_work(system_freezable_wq, &apu->hold_work);
+		dev_dbg(apu->dev, "firmware woke up (IPI %u)\n", hdr->id);
+	}
+
 	if (hdr->len > APU_SHARE_BUFFER_SIZE) {
 		dev_warn(apu->dev, "IPI %u too long (%u)\n", hdr->id, hdr->len);
 		return IRQ_HANDLED;
@@ -369,7 +421,21 @@ static irqreturn_t mtk_apu_irq_thread(int irq, void *priv)
 	switch (hdr->id) {
 	case APU_IPI_INIT:
 		apu->rx[min_t(u32, hdr->len, APU_SHARE_BUFFER_SIZE - 1)] = 0;
+		if (apu->booted) {
+			u64 now = sched_clock();
+
+			/*
+			 * A warm boot nobody asked for (the SoC woke the APU on
+			 * its way out of system suspend). The firmware only
+			 * goes back to deep idle once the host has sent it
+			 * something, so give it the time.
+			 */
+			dev_info(apu->dev, "firmware warm boot\n");
+			mtk_apu_ipi_send(apu, APU_IPI_TIMESYNC, &now, sizeof(now));
+			break;
+		}
 		dev_info(apu->dev, "firmware up: %s\n", apu->rx);
+		apu->booted = true;
 		complete(&apu->boot_done);
 		break;
 	case APU_IPI_DEEP_IDLE:
@@ -387,6 +453,14 @@ static irqreturn_t mtk_apu_irq_thread(int irq, void *priv)
 	}
 
 	return IRQ_HANDLED;
+}
+
+static void mtk_apu_hold_work(struct work_struct *work)
+{
+	struct mtk_apu *apu = container_of(work, struct mtk_apu, hold_work);
+
+	if (pm_runtime_resume_and_get(apu->dev) < 0)
+		dev_err(apu->dev, "cannot hold the APU power\n");
 }
 
 static void mtk_apu_config_init(struct mtk_apu *apu)
@@ -470,6 +544,7 @@ static int mtk_apu_probe(struct platform_device *pdev)
 	mutex_init(&apu->send_lock);
 	init_completion(&apu->boot_done);
 	INIT_WORK(&apu->boot_work, mtk_apu_boot_work);
+	INIT_WORK(&apu->hold_work, mtk_apu_hold_work);
 
 	apu->mbox = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(apu->mbox))
