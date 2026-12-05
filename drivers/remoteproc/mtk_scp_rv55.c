@@ -1202,29 +1202,52 @@ static void scp_sensor_disable(struct mt6878_scp *scp, u8 type)
  * On-change sensors are flushed on enable so their first reading is primed, and
  * raw-mode sensors (the SAR) are additionally put into raw streaming.
  */
-static int scp_sensor_get(struct scp_sensor *s)
+static int scp_sensor_start(struct scp_sensor *s)
 {
 	struct mt6878_scp *scp = s->scp;
+	int ret;
+
+	ret = scp_sensor_enable(scp, s->desc->type, s->desc->period_ns, 0);
+	if (ret)
+		return ret;
+	/*
+	 * Fused sensors need a standalone CONFIG to start their pipeline;
+	 * the SCP's fusion manager brings up its own physical inputs
+	 * (accel/gyro/mag), so we do not enable those from here.
+	 */
+	if (s->desc->fusion)
+		scp_sensor_config(scp, s->desc->type, s->desc->period_ns, 0);
+	if (s->desc->on_change || s->desc->raw)
+		scp_sensor_flush(scp, s->desc->type);
+	/* put a raw-mode sensor into raw streaming once it is enabled */
+	if (s->desc->raw)
+		scp_sensor_rawdata(scp, s->desc->type, true);
+	return 0;
+}
+
+static void scp_sensor_stop(struct scp_sensor *s)
+{
+	unsigned long flags;
+
+	/* leave raw mode before the sensor itself is disabled */
+	if (s->desc->raw)
+		scp_sensor_rawdata(s->scp, s->desc->type, false);
+	/* stop a fused sensor's pipeline first; DISABLE alone won't */
+	if (s->desc->fusion)
+		scp_sensor_config(s->scp, s->desc->type, 0, 0);
+	scp_sensor_disable(s->scp, s->desc->type);
+	spin_lock_irqsave(&s->lock, flags);
+	s->valid = false;	/* cached sample is stale once stopped */
+	spin_unlock_irqrestore(&s->lock, flags);
+}
+
+static int scp_sensor_get(struct scp_sensor *s)
+{
 	int ret = 0;
 
 	mutex_lock(&s->en_lock);
-	if (s->users == 0) {
-		ret = scp_sensor_enable(scp, s->desc->type,
-					s->desc->period_ns, 0);
-		/*
-		 * Fused sensors need a standalone CONFIG to start their pipeline;
-		 * the SCP's fusion manager brings up its own physical inputs
-		 * (accel/gyro/mag), so we do not enable those from here.
-		 */
-		if (!ret && s->desc->fusion)
-			scp_sensor_config(scp, s->desc->type,
-					  s->desc->period_ns, 0);
-		if (!ret && (s->desc->on_change || s->desc->raw))
-			scp_sensor_flush(scp, s->desc->type);
-		/* put a raw-mode sensor into raw streaming once it is enabled */
-		if (!ret && s->desc->raw)
-			scp_sensor_rawdata(scp, s->desc->type, true);
-	}
+	if (s->users == 0)
+		ret = scp_sensor_start(s);
 	if (!ret)
 		s->users++;
 	mutex_unlock(&s->en_lock);
@@ -1233,21 +1256,9 @@ static int scp_sensor_get(struct scp_sensor *s)
 
 static void scp_sensor_put(struct scp_sensor *s)
 {
-	unsigned long flags;
-
 	mutex_lock(&s->en_lock);
-	if (!WARN_ON(s->users == 0) && --s->users == 0) {
-		/* leave raw mode before the sensor itself is disabled */
-		if (s->desc->raw)
-			scp_sensor_rawdata(s->scp, s->desc->type, false);
-		/* stop a fused sensor's pipeline first; DISABLE alone won't */
-		if (s->desc->fusion)
-			scp_sensor_config(s->scp, s->desc->type, 0, 0);
-		scp_sensor_disable(s->scp, s->desc->type);
-		spin_lock_irqsave(&s->lock, flags);
-		s->valid = false;	/* cached sample is stale once stopped */
-		spin_unlock_irqrestore(&s->lock, flags);
-	}
+	if (!WARN_ON(s->users == 0) && --s->users == 0)
+		scp_sensor_stop(s);
 	mutex_unlock(&s->en_lock);
 }
 
@@ -1714,6 +1725,58 @@ static void mt6878_scp_remove(struct platform_device *pdev)
 		iounmap(scp->data_ring);
 }
 
+/*
+ * None of the sensors is a wake-up source, but every sample a streaming one
+ * delivers raises the SCP IPC request to the SPM, which then wakes the whole
+ * system: stop them for the system sleep and start them again afterwards. The
+ * users keep their references, so the sensors are invisible to them.
+ */
+static int mt6878_scp_suspend(struct device *dev)
+{
+	struct mt6878_scp *scp = dev_get_drvdata(dev);
+	int i;
+
+	if (!atomic_read(&scp->sensor_ready))
+		return 0;
+
+	for (i = 0; i < SCP_NR_SENSORS; i++) {
+		struct scp_sensor *s = &scp->sensors[i];
+
+		mutex_lock(&s->en_lock);
+		if (s->users)
+			scp_sensor_stop(s);
+		mutex_unlock(&s->en_lock);
+	}
+	flush_work(&scp->drain);
+	return 0;
+}
+
+static int mt6878_scp_resume(struct device *dev)
+{
+	struct mt6878_scp *scp = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (!atomic_read(&scp->sensor_ready))
+		return 0;
+
+	for (i = 0; i < SCP_NR_SENSORS; i++) {
+		struct scp_sensor *s = &scp->sensors[i];
+
+		mutex_lock(&s->en_lock);
+		if (s->users) {
+			ret = scp_sensor_start(s);
+			if (ret)
+				dev_warn(dev, "cannot restart %s: %d\n",
+					 s->desc->name, ret);
+		}
+		mutex_unlock(&s->en_lock);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt6878_scp_pm_ops, mt6878_scp_suspend,
+				mt6878_scp_resume);
+
 static const struct of_device_id mt6878_scp_of_match[] = {
 	{ .compatible = "mediatek,mt6878-scp" },
 	{}
@@ -1726,6 +1789,7 @@ static struct platform_driver mt6878_scp_driver = {
 	.driver = {
 		.name = "mt6878-scp-rv55",
 		.of_match_table = mt6878_scp_of_match,
+		.pm = pm_sleep_ptr(&mt6878_scp_pm_ops),
 	},
 };
 module_platform_driver(mt6878_scp_driver);
